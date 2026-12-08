@@ -155,6 +155,56 @@ jobs:
             grep -q '^android.newDsl' android/gradle.properties || echo 'android.newDsl=false' >> android/gradle.properties
           fi
 
+      - name: Auto-fix build.gradle (minify + shrink)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          python3 - <<'PYEOF'
+          import re, pathlib
+
+          candidates = ["android/app/build.gradle", "android/app/build.gradle.kts"]
+          path = next((p for p in candidates if pathlib.Path(p).exists()), None)
+          if not path:
+              print("build.gradle app tidak ditemukan, skip patch")
+              raise SystemExit(0)
+
+          text = pathlib.Path(path).read_text()
+          is_kts = path.endswith(".kts")
+
+          if "minifyEnabled" in text or "isMinifyEnabled" in text:
+              print("minify sudah diatur, skip patch")
+          else:
+              if is_kts:
+                  block = (
+                      "        release {\n"
+                      "            isMinifyEnabled = true\n"
+                      "            isShrinkResources = true\n"
+                      "            proguardFiles(getDefaultProguardFile(\"proguard-android-optimize.txt\"), \"proguard-rules.pro\")\n"
+                      "        }\n"
+                  )
+              else:
+                  block = (
+                      "        release {\n"
+                      "            minifyEnabled true\n"
+                      "            shrinkResources true\n"
+                      "            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'\n"
+                      "        }\n"
+                  )
+
+              m = re.search(r"buildTypes\s*\{", text)
+              if m:
+                  insert_at = m.end()
+                  text = text[:insert_at] + "\n" + block + text[insert_at:]
+                  pathlib.Path(path).write_text(text)
+                  print(f"Patched {path}")
+              else:
+                  print("buildTypes block tidak ditemukan, skip patch")
+
+          # proguard-rules.pro wajib ada walau kosong, biar proguardFiles tidak error
+          pg = pathlib.Path("android/app/proguard-rules.pro")
+          if not pg.exists():
+              pg.write_text("# auto-generated, kosong\n")
+          PYEOF
+
       - name: Build APK
         working-directory: ${{ env.PROJECT_DIR }}
         env:
@@ -162,12 +212,11 @@ jobs:
         run: |
           MODE=release
           [ "$BUILD_TYPE" = "debug" ] && MODE=debug
-          flutter build apk --$MODE || \
-            flutter build apk --$MODE --android-skip-build-dependency-validation
+          flutter build apk --$MODE --target-platform android-arm64 --split-per-abi || \
+            flutter build apk --$MODE --target-platform android-arm64 --split-per-abi --android-skip-build-dependency-validation
 
       - uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.job_id }}
           path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/*.apk
           retention-days: 1
-          
