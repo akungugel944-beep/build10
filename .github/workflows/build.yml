@@ -137,6 +137,7 @@ jobs:
             rm -f "$RES/mipmap-$D"/ic_launcher.{jpg,jpeg,webp} "$RES/mipmap-$D"/ic_launcher_round.{jpg,jpeg,webp}
             [ -f "$RES/mipmap-$D/ic_launcher_round.png" ] && cp "$OUT" "$RES/mipmap-$D/ic_launcher_round.png"
           done
+          true  # PATCH: pastikan step ikon selalu exit 0
 
       - name: Auto-fix Gradle
         working-directory: ${{ env.PROJECT_DIR }}
