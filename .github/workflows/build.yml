@@ -15,6 +15,14 @@ on:
         description: "URL ZIP (opsional, untuk mode URL)"
         required: false
         type: string
+      project_type:
+        description: "flutter (default) / web (Web to APK)"
+        required: false
+        default: "flutter"
+        type: choice
+        options:
+          - flutter
+          - web
       build_type:
         description: "release / debug"
         required: false
@@ -30,6 +38,7 @@ permissions:
 
 jobs:
   build:
+    if: ${{ inputs.project_type != 'web' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -220,3 +229,113 @@ jobs:
           name: apk-${{ inputs.job_id }}
           path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/*.apk
           retention-days: 1
+
+
+  # ---------------------------------------------------------------
+  # Web to APK: ZIP website (index.html) -> APK lewat Capacitor (WebView)
+  # APK ditandatangani debug key, jadi langsung bisa di-install.
+  # ---------------------------------------------------------------
+  build-web:
+    if: ${{ inputs.project_type == 'web' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Download project ZIP
+        env:
+          ZIP_PATH: ${{ inputs.zip_path }}
+          ZIP_URL: ${{ inputs.zip_url }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ZIP_URL" ]; then
+            curl -fSL --retry 3 --retry-delay 2 "$ZIP_URL" -o project.zip
+          elif [ -n "$ZIP_PATH" ]; then
+            ENCODED_PATH="$(python3 -c 'import os,sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$ZIP_PATH")"
+            curl -fSL --retry 3 --retry-delay 2 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/$REPOSITORY/contents/$ENCODED_PATH?ref=$REF_NAME" \
+              -o project.zip
+          else
+            echo "zip_path atau zip_url wajib diisi"
+            exit 1
+          fi
+          unzip -tq project.zip
+          mkdir src
+          unzip -q project.zip -d src
+          # Folder yang berisi index.html (paling dangkal dulu)
+          INDEX="$(find src -name index.html -not -path "*/node_modules/*" -not -path "*/.*" | awk '{ print gsub("/","/") " " $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)"
+          [ -n "$INDEX" ] || { echo "index.html tidak ditemukan di ZIP"; exit 1; }
+          echo "WEB_DIR=$(dirname "$INDEX")" >> "$GITHUB_ENV"
+
+      - name: Siapkan isi website
+        working-directory: ${{ env.WEB_DIR }}
+        run: |
+          set -euo pipefail
+          # Project npm (Vite, React, dll) yang punya script build -> build dulu
+          if [ -f package.json ] && node -e 'process.exit(((require("./package.json").scripts||{}).build)?0:1)'; then
+            npm install --no-audit --no-fund
+            npm run build
+            for D in dist build out; do
+              if [ -f "$D/index.html" ]; then
+                echo "WEB_OUT=$PWD/$D" >> "$GITHUB_ENV"
+                exit 0
+              fi
+            done
+            echo "Hasil build web (dist/build/out dengan index.html) tidak ditemukan"
+            exit 1
+          fi
+          echo "WEB_OUT=$PWD" >> "$GITHUB_ENV"
+
+      - name: Buat project Android (Capacitor)
+        run: |
+          set -euo pipefail
+          mkdir capapp
+          cp -r "$WEB_OUT" capapp/www
+          rm -rf capapp/www/node_modules capapp/www/.git
+          cd capapp
+          APP_NAME="$(python3 - <<'PY'
+          import re, pathlib, json
+          t = pathlib.Path("www/index.html").read_text(errors="ignore")
+          m = re.search(r"<title[^>]*>(.*?)</title>", t, re.I | re.S)
+          name = (m.group(1).strip() if m else "") or "Web App"
+          name = re.sub(r"[^\w .\-]", "", name)[:30].strip() or "Web App"
+          print(name)
+          PY
+          )"
+          APP_NAME="$APP_NAME" python3 - <<'PY'
+          import json, os
+          json.dump({"appId": "com.web2apk.app", "appName": os.environ["APP_NAME"], "webDir": "www"}, open("capacitor.config.json", "w"))
+          json.dump({"name": "web2apk", "version": "1.0.0", "private": True}, open("package.json", "w"))
+          PY
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap add android
+          npx cap sync android
+
+      - name: Build APK
+        working-directory: capapp/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.job_id }}
+          path: capapp/android/app/build/outputs/apk/debug/*.apk
+          retention-days: 1
+          
