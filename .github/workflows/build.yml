@@ -23,6 +23,19 @@ on:
         options:
           - flutter
           - web
+      web_url:
+        description: "Link website (khusus project_type=web)"
+        required: false
+        type: string
+      app_name:
+        description: "Nama aplikasi (khusus project_type=web)"
+        required: false
+        default: "Web App"
+        type: string
+      icon_path:
+        description: "Path foto ikon APK di repository (khusus project_type=web, opsional)"
+        required: false
+        type: string
       build_type:
         description: "release / debug"
         required: false
@@ -232,18 +245,14 @@ jobs:
 
 
   # ---------------------------------------------------------------
-  # Web to APK: ZIP website (index.html) -> APK lewat Capacitor (WebView)
+  # Web to APK: link website -> APK (Capacitor, WebView memuat link tsb)
   # APK ditandatangani debug key, jadi langsung bisa di-install.
   # ---------------------------------------------------------------
   build-web:
     if: ${{ inputs.project_type == 'web' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -253,79 +262,95 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Download project ZIP
+      - name: Download foto ikon
+        if: ${{ inputs.icon_path != '' }}
+        continue-on-error: true
         env:
-          ZIP_PATH: ${{ inputs.zip_path }}
-          ZIP_URL: ${{ inputs.zip_url }}
+          ICON_PATH: ${{ inputs.icon_path }}
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [ -n "$ZIP_URL" ]; then
-            curl -fSL --retry 3 --retry-delay 2 "$ZIP_URL" -o project.zip
-          elif [ -n "$ZIP_PATH" ]; then
-            ENCODED_PATH="$(python3 -c 'import os,sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$ZIP_PATH")"
-            curl -fSL --retry 3 --retry-delay 2 \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github.raw" \
-              "https://api.github.com/repos/$REPOSITORY/contents/$ENCODED_PATH?ref=$REF_NAME" \
-              -o project.zip
-          else
-            echo "zip_path atau zip_url wajib diisi"
-            exit 1
-          fi
-          unzip -tq project.zip
-          mkdir src
-          unzip -q project.zip -d src
-          # Folder yang berisi index.html (paling dangkal dulu)
-          INDEX="$(find src -name index.html -not -path "*/node_modules/*" -not -path "*/.*" | awk '{ print gsub("/","/") " " $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)"
-          [ -n "$INDEX" ] || { echo "index.html tidak ditemukan di ZIP"; exit 1; }
-          echo "WEB_DIR=$(dirname "$INDEX")" >> "$GITHUB_ENV"
-
-      - name: Siapkan isi website
-        working-directory: ${{ env.WEB_DIR }}
-        run: |
-          set -euo pipefail
-          # Project npm (Vite, React, dll) yang punya script build -> build dulu
-          if [ -f package.json ] && node -e 'process.exit(((require("./package.json").scripts||{}).build)?0:1)'; then
-            npm install --no-audit --no-fund
-            npm run build
-            for D in dist build out; do
-              if [ -f "$D/index.html" ]; then
-                echo "WEB_OUT=$PWD/$D" >> "$GITHUB_ENV"
-                exit 0
-              fi
-            done
-            echo "Hasil build web (dist/build/out dengan index.html) tidak ditemukan"
-            exit 1
-          fi
-          echo "WEB_OUT=$PWD" >> "$GITHUB_ENV"
+          ENCODED_PATH="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$ICON_PATH")"
+          curl -fSL --retry 3 --retry-delay 2 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/$REPOSITORY/contents/$ENCODED_PATH?ref=$REF_NAME" \
+            -o icon.img
 
       - name: Buat project Android (Capacitor)
+        env:
+          WEB_URL: ${{ inputs.web_url }}
+          APP_NAME: ${{ inputs.app_name }}
         run: |
           set -euo pipefail
+          case "$WEB_URL" in
+            http://*|https://*) ;;
+            *) echo "web_url wajib diawali http:// atau https://"; exit 1 ;;
+          esac
           mkdir capapp
-          cp -r "$WEB_OUT" capapp/www
-          rm -rf capapp/www/node_modules capapp/www/.git
           cd capapp
-          APP_NAME="$(python3 - <<'PY'
-          import re, pathlib, json
-          t = pathlib.Path("www/index.html").read_text(errors="ignore")
-          m = re.search(r"<title[^>]*>(.*?)</title>", t, re.I | re.S)
-          name = (m.group(1).strip() if m else "") or "Web App"
-          name = re.sub(r"[^\w .\-]", "", name)[:30].strip() or "Web App"
-          print(name)
-          PY
-          )"
-          APP_NAME="$APP_NAME" python3 - <<'PY'
-          import json, os
-          json.dump({"appId": "com.web2apk.app", "appName": os.environ["APP_NAME"], "webDir": "www"}, open("capacitor.config.json", "w"))
+          mkdir www
+          python3 - <<'PY'
+          import json, os, re
+          from urllib.parse import urlparse
+
+          url = os.environ["WEB_URL"].strip()
+          name = re.sub(r"[^\w .&\-]", "", os.environ.get("APP_NAME", "")).strip()[:30] or "Web App"
+          host = (urlparse(url).hostname or "web").lower()
+          slug = re.sub(r"[^a-z0-9]", "", host)[:24] or "web"
+          app_id = "com.web2apk.w" + slug
+
+          # Halaman cadangan kalau link tidak bisa dimuat
+          open("www/index.html", "w").write(
+              "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+              "<title>" + name + "</title><body style='font-family:sans-serif;text-align:center;padding:40px'>"
+              "<p>Memuat...</p>"
+          )
+          cfg = {
+              "appId": app_id,
+              "appName": name,
+              "webDir": "www",
+              "server": {
+                  "url": url,
+                  "cleartext": url.startswith("http://"),
+                  "allowNavigation": ["*"],
+              },
+          }
+          json.dump(cfg, open("capacitor.config.json", "w"))
           json.dump({"name": "web2apk", "version": "1.0.0", "private": True}, open("package.json", "w"))
           PY
           npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
           npx cap add android
           npx cap sync android
+
+      - name: Pasang ikon
+        if: ${{ inputs.icon_path != '' }}
+        continue-on-error: true
+        working-directory: capapp
+        run: |
+          set -euo pipefail
+          if [ ! -s ../icon.img ]; then
+            echo "Foto ikon tidak ada, pakai ikon bawaan."
+            exit 0
+          fi
+          if command -v magick >/dev/null 2>&1; then IM="magick"
+          elif command -v convert >/dev/null 2>&1; then IM="convert"
+          else sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick && IM="convert"
+          fi
+          RES=android/app/src/main/res
+          # Ikon adaptif bawaan dihapus supaya foto ikon dipakai apa adanya
+          rm -rf "$RES"/mipmap-anydpi-v26
+          for E in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            D="${E%%:*}"; S="${E##*:}"
+            mkdir -p "$RES/mipmap-$D"
+            OUT="$RES/mipmap-$D/ic_launcher.png"
+            $IM "../icon.img[0]" -background white -alpha remove -alpha off \
+              -resize "${S}x${S}^" -gravity center -extent "${S}x${S}" \
+              -strip "PNG24:$OUT"
+            cp "$OUT" "$RES/mipmap-$D/ic_launcher_round.png"
+          done
 
       - name: Build APK
         working-directory: capapp/android
