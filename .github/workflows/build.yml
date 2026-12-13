@@ -278,17 +278,17 @@ jobs:
               p.write_text("\n".join(lines) + "\n")
           PYEOF
 
-      # FIX RELEASE: jangan paksa minify/shrink (R8 sering gagal di project random).
-      # Pastikan signingConfig release pakai debug key agar APK bisa di-install,
-      # dan siapkan proguard-rules.pro. Jika project sendiri sudah minify=true
-      # dan gagal, step Build akan matikan minify lalu coba lagi.
-      - name: Auto-fix build.gradle (release signing + proguard aman)
+      # FIX RELEASE (v3 – sangat teliti):
+      # Penyebab #1 release gagal saat debug OK = signing/keystore + R8/minify + icon tree-shake.
+      # Strategi: netralisasi TOTAL signing custom, paksa debug key, matikan minify,
+      # pastikan SDK/namespace/multidex, lalu beberapa fallback build.
+      - name: Auto-fix build.gradle (release aman)
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           python3 - <<'PYEOF'
-          import re, pathlib
+          import re, pathlib, shutil
 
-          PROGUARD = """# auto-generated – keep rules minimal agar R8 tidak gagal
+          PROGUARD = """# auto-generated CI
           -dontwarn com.google.android.play.core.**
           -dontwarn io.flutter.embedding.engine.deferredcomponents.**
           -dontwarn javax.annotation.**
@@ -297,11 +297,11 @@ jobs:
           -dontwarn org.openjsse.**
           -dontwarn com.google.errorprone.annotations.**
           -keep class io.flutter.app.** { *; }
-          -keep class io.flutter.plugin.**  { *; }
-          -keep class io.flutter.util.**  { *; }
-          -keep class io.flutter.view.**  { *; }
-          -keep class io.flutter.**  { *; }
-          -keep class io.flutter.plugins.**  { *; }
+          -keep class io.flutter.plugin.** { *; }
+          -keep class io.flutter.util.** { *; }
+          -keep class io.flutter.view.** { *; }
+          -keep class io.flutter.** { *; }
+          -keep class io.flutter.plugins.** { *; }
           -keep class com.google.firebase.** { *; }
           -dontwarn com.google.firebase.**
           """
@@ -312,69 +312,228 @@ jobs:
               print("build.gradle app tidak ditemukan, skip patch")
               raise SystemExit(0)
 
+          is_kts = path.endswith(".kts")
+          f = pathlib.Path(path)
+          text = f.read_text()
+          pathlib.Path(path + ".orig.bak").write_text(text)
+          print(f"Patch target: {path} (kts={is_kts})")
+
+          # --- proguard-rules.pro ---
           pg = pathlib.Path("android/app/proguard-rules.pro")
           if not pg.exists():
               pg.write_text(PROGUARD)
-              print("proguard-rules.pro dibuat")
-          else:
-              t = pg.read_text()
-              if "io.flutter.app" not in t:
-                  pg.write_text(t.rstrip() + "\n" + PROGUARD)
-                  print("proguard-rules.pro dilengkapi keep Flutter")
+              print("+ proguard-rules.pro dibuat")
+          elif "io.flutter.app" not in pg.read_text():
+              pg.write_text(pg.read_text().rstrip() + "\n" + PROGUARD)
+              print("+ proguard-rules.pro dilengkapi")
 
-          f = pathlib.Path(path)
-          text = f.read_text()
-          is_kts = path.endswith(".kts")
-
-          # Backup asli (untuk restore bila perlu)
-          pathlib.Path(path + ".noshrink.bak").write_text(text)
+          # --- nonaktifkan key.properties di mana pun ---
+          for kp in ("android/key.properties", "key.properties", "android/app/key.properties"):
+              kpp = pathlib.Path(kp)
+              if kpp.exists():
+                  kpp.rename(str(kpp) + ".disabled")
+                  print(f"+ {kp} → .disabled")
 
           def block_end(s, open_idx):
               depth = 0
               for i in range(open_idx, len(s)):
-                  if s[i] == "{":
+                  c = s[i]
+                  if c == "{":
                       depth += 1
-                  elif s[i] == "}":
+                  elif c == "}":
                       depth -= 1
                       if depth == 0:
                           return i
               return len(s)
 
-          # Pastikan release memakai signingConfigs.debug
-          # (banyak project gagal release karena signingConfig null / keystore tidak ada)
+          # --- Comment-out pemuatan key.properties (biar tidak error FileNotFound) ---
+          # Pola umum:
+          #   def keystorePropertiesFile = rootProject.file('key.properties')
+          #   if (keystorePropertiesFile.exists()) { keystoreProperties.load(...) }
+          text = re.sub(
+              r"^([ \t]*def\s+keystorePropertiesFile\s*=\s*[^\n]+)$",
+              r"// CI-disabled: \1\n def keystorePropertiesFile = new File('/dev/null')",
+              text,
+              flags=re.M,
+          )
+          text = re.sub(
+              r"^([ \t]*val\s+keystorePropertiesFile\s*=\s*[^\n]+)$",
+              r"// CI-disabled: \1\n val keystorePropertiesFile = java.io.File(\"/dev/null\")",
+              text,
+              flags=re.M,
+          )
+          # load(...) langsung tanpa cek exists
+          text = re.sub(
+              r"^([ \t]*keystoreProperties\.load\([^\n]+)$",
+              r"// CI-disabled: \1",
+              text,
+              flags=re.M,
+          )
+
+          # --- Netralisasi storeFile apa pun bentuknya ---
+          text = re.sub(
+              r"storeFile\s*=?\s*file\([^\)]*\)",
+              "/* storeFile disabled CI */",
+              text,
+          )
+          text = re.sub(
+              r"storeFile\s*=?\s*keystoreProperties\[[^\]]+\][^\n]*",
+              "/* storeFile disabled CI */",
+              text,
+          )
+          text = re.sub(
+              r"storeFile\s*=\s*[^\n]+",
+              "/* storeFile disabled CI */",
+              text,
+          )
+
+          # --- FORCE signingConfig debug di buildTypes.release (override total) ---
           if is_kts:
               sign_line = '            signingConfig = signingConfigs.getByName("debug")\n'
+              minify_lines = (
+                  "            isMinifyEnabled = false\n"
+                  "            isShrinkResources = false\n"
+              )
           else:
               sign_line = "            signingConfig signingConfigs.debug\n"
+              minify_lines = (
+                  "            minifyEnabled false\n"
+                  "            shrinkResources false\n"
+              )
 
           m = re.search(r"buildTypes\s*\{", text)
           if m:
               bt_open = m.end() - 1
               bt_end = block_end(text, bt_open)
               body = text[bt_open:bt_end]
-              r = re.search(r"(?:getByName\(\s*[\"']release[\"']\s*\)|\brelease)\s*\{", body)
+              r = re.search(
+                  r"(?:getByName\(\s*[\"']release[\"']\s*\)|\brelease)\s*\{",
+                  body,
+              )
               if r:
                   at = bt_open + r.end()
-                  release_body_end = block_end(text, at - 1)
-                  release_body = text[at:release_body_end]
-                  if "signingConfig" not in release_body:
-                      text = text[:at] + "\n" + sign_line + text[at:]
-                      print("signingConfig debug ditambahkan ke blok release")
-                  else:
-                      print("signingConfig sudah ada di release, biarkan")
+                  rel_end = block_end(text, at - 1)
+                  rel_body = text[at:rel_end]
+                  # hapus signingConfig lama (semua variasi)
+                  rel_body = re.sub(
+                      r"[ \t]*signingConfig\s*=?\s*signingConfigs\.[^\n]+\n?",
+                      "",
+                      rel_body,
+                  )
+                  rel_body = re.sub(
+                      r"[ \t]*signingConfig\s*=\s*signingConfigs\.getByName\([^\)]*\)\n?",
+                      "",
+                      rel_body,
+                  )
+                  # hapus minify/shrink lama lalu tulis ulang false
+                  rel_body = re.sub(
+                      r"[ \t]*(?:isMinifyEnabled|minifyEnabled)\s*=?\s*(?:true|false)\n?",
+                      "",
+                      rel_body,
+                  )
+                  rel_body = re.sub(
+                      r"[ \t]*(?:isShrinkResources|shrinkResources)\s*=?\s*(?:true|false)\n?",
+                      "",
+                      rel_body,
+                  )
+                  text = text[:at] + "\n" + sign_line + minify_lines + rel_body + text[rel_end:]
+                  print("+ release: signingConfig=debug, minify=false (override)")
               else:
                   at = m.end()
-                  text = text[:at] + "\n        release {\n" + sign_line + "        }\n" + text[at:]
-                  print("blok release + signingConfig debug dibuat")
+                  text = (
+                      text[:at]
+                      + "\n        release {\n"
+                      + sign_line
+                      + minify_lines
+                      + "        }\n"
+                      + text[at:]
+                  )
+                  print("+ blok release dibuat (signing=debug, minify=false)")
           else:
-              print("buildTypes tidak ditemukan, skip signing patch")
+              print("! buildTypes tidak ditemukan")
 
-          # JANGAN paksa minifyEnabled/shrinkResources.
-          # Project yang sudah set minify sendiri dibiarkan; yang belum biarkan OFF
-          # (lebih aman untuk build bot – R8 sering gagal di dependency random).
+          # Matikan minify di seluruh file (jaga-jaga di luar blok release)
+          text2 = text
+          text2 = re.sub(r"(isMinifyEnabled\s*=\s*)true\b", r"\1false", text2)
+          text2 = re.sub(r"(minifyEnabled\s+)true\b", r"\1false", text2)
+          text2 = re.sub(r"(isShrinkResources\s*=\s*)true\b", r"\1false", text2)
+          text2 = re.sub(r"(shrinkResources\s+)true\b", r"\1false", text2)
+          if text2 != text:
+              print("+ minify/shrink true→false (global)")
+              text = text2
+
+          # --- multiDexEnabled ---
+          if "multiDexEnabled" not in text and "isMultiDexEnabled" not in text:
+              dc = re.search(r"defaultConfig\s*\{", text)
+              if dc:
+                  at = dc.end()
+                  line = "        multiDexEnabled = true\n" if is_kts else "        multiDexEnabled true\n"
+                  text = text[:at] + "\n" + line + text[at:]
+                  print("+ multiDexEnabled true")
+
+          # --- namespace (wajib AGP 8+) ---
+          if re.search(r"\bnamespace\b", text) is None:
+              ns = None
+              m_ns = re.search(
+                  r"""(?:applicationId|namespace)\s*=?\s*['"]([^'"]+)['"]""",
+                  text,
+              )
+              if m_ns:
+                  ns = m_ns.group(1)
+              else:
+                  man = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+                  if man.exists():
+                  mm = re.search(r'package\s*=\s*"([^"]+)"', man.read_text())
+                      if mm:
+                          ns = mm.group(1)
+              if ns:
+                  am = re.search(r"android\s*\{", text)
+                  if am:
+                      at = am.end()
+                      line = f'    namespace = "{ns}"\n' if is_kts else f'    namespace "{ns}"\n'
+                      text = text[:at] + "\n" + line + text[at:]
+                      print(f"+ namespace {ns}")
+
+          # --- compileSdk / targetSdk minimal 34 ---
+          def bump(m, min_v=34):
+              try:
+                  v = int(m.group(2))
+              except Exception:
+                  return m.group(0)
+              return m.group(1) + str(max(v, min_v))
+
+          text2 = re.sub(r"(compileSdk(?:Version)?\s*=?\s*)(\d+)\b", lambda m: bump(m), text)
+          if text2 != text:
+              print("+ compileSdk >= 34")
+              text = text2
+          text2 = re.sub(r"(targetSdk(?:Version)?\s*=?\s*)(\d+)\b", lambda m: bump(m), text)
+          if text2 != text:
+              print("+ targetSdk >= 34")
+              text = text2
+
+          # --- minSdk minimal 23 (plugin modern) ---
+          def bump_min(m):
+              try:
+                  v = int(m.group(2))
+              except Exception:
+                  return m.group(0)
+              return m.group(1) + str(max(v, 23))
+
+          text2 = re.sub(r"(minSdk(?:Version)?\s*=?\s*)(\d+)\b", bump_min, text)
+          if text2 != text:
+              print("+ minSdk >= 23")
+              text = text2
 
           f.write_text(text)
-          print(f"Patched {path} (signing only, minify tidak dipaksa)")
+          print(f"Patched {path} OK")
+
+          # Dump cuplikan release block ke log (membantu debug)
+          m = re.search(r"buildTypes\s*\{", text)
+          if m:
+              snippet = text[m.start(): m.start() + 800]
+              print("--- cuplikan buildTypes (setelah patch) ---")
+              print(snippet[:800])
+              print("--- end cuplikan ---")
           PYEOF
 
       - name: Build APK
@@ -385,7 +544,6 @@ jobs:
           set -uo pipefail
           MODE=release
           [ "$BUILD_TYPE" = "debug" ] && MODE=debug
-          ARGS=(--"$MODE" --target-platform android-arm64 --split-per-abi)
           LOG="$RUNNER_TEMP/build.log"
           : > "$LOG"
 
@@ -401,77 +559,76 @@ jobs:
 
           bump_heap() {
             if grep -qE 'Java heap space|OutOfMemoryError|GC overhead limit|Metaspace' "$LOG"; then
-              echo "Terdeteksi kehabisan memori, heap Gradle dinaikkan ke 6g"
+              echo "OOM terdeteksi → heap 6g"
               if [ -f android/gradle.properties ]; then
                 sed -i -E '/^org\.gradle\.jvmargs=/ s/-Xmx[0-9]+[kKmMgG]/-Xmx6g/' android/gradle.properties
+                # pastikan ada jvmargs
+                grep -q '^org.gradle.jvmargs=' android/gradle.properties || \
+                  echo 'org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g' >> android/gradle.properties
               fi
               pkill -f '[G]radleDaemon' || true
               sleep 2
             fi
           }
 
-          disable_minify() {
-            python3 - <<'PY'
-          import re, pathlib
-          for path in ("android/app/build.gradle", "android/app/build.gradle.kts"):
-              f = pathlib.Path(path)
-              if not f.exists():
-                  continue
-              t = f.read_text()
-              orig = t
-              t = re.sub(r"(isMinifyEnabled\s*=\s*)true", r"\1false", t)
-              t = re.sub(r"(minifyEnabled\s+)true", r"\1false", t)
-              t = re.sub(r"(isShrinkResources\s*=\s*)true", r"\1false", t)
-              t = re.sub(r"(shrinkResources\s+)true", r"\1false", t)
-              if t != orig:
-                  f.write_text(t)
-                  print(f"minify/shrink dimatikan di {path}")
-          PY
-          }
-
-          restore_gradle() {
-            for F in android/app/build.gradle android/app/build.gradle.kts; do
-              if [ -f "$F.noshrink.bak" ]; then
-                cp "$F.noshrink.bak" "$F"
-                echo "Restored $F dari backup"
-              fi
-            done
+          # Bersihkan build cache antar percobaan jika gagal parah
+          clean_build() {
+            echo "flutter clean (ringan)"
+            flutter clean >/dev/null 2>&1 || true
+            rm -rf build android/.gradle android/app/build 2>/dev/null || true
           }
 
           OK=0
+          BASE=(--"$MODE" --target-platform android-arm64)
 
-          # Percobaan 1: build normal (signing sudah di-patch, minify sesuai project)
-          if attempt "Percobaan 1: build normal ($MODE)" flutter build apk "${ARGS[@]}"; then OK=1; fi
+          # 1) Normal + split-per-abi
+          if attempt "Percobaan 1: $MODE + split-per-abi" \
+              flutter build apk "${BASE[@]}" --split-per-abi; then OK=1; fi
 
-          # Percobaan 2: skip dependency validation + naikkan heap bila OOM
+          # 2) Skip dependency validation
           if [ "$OK" != "1" ]; then
             bump_heap
-            if attempt "Percobaan 2: skip dependency validation" flutter build apk "${ARGS[@]}" --android-skip-build-dependency-validation; then OK=1; fi
+            if attempt "Percobaan 2: skip dependency validation" \
+                flutter build apk "${BASE[@]}" --split-per-abi --android-skip-build-dependency-validation; then OK=1; fi
           fi
 
-          # Percobaan 3: matikan minify/shrink (penyebab #1 gagal release = R8)
+          # 3) no-tree-shake-icons (sering gagal HANYA di release)
           if [ "$OK" != "1" ]; then
             bump_heap
-            if grep -qE 'minifyReleaseWithR8|R8|Proguard|shrinkResources|Missing class|Missing classes' "$LOG"; then
-              echo "Terdeteksi error R8/minify → matikan minify"
-            fi
-            restore_gradle
-            disable_minify
-            if attempt "Percobaan 3: tanpa minify/shrink" flutter build apk "${ARGS[@]}" --android-skip-build-dependency-validation; then OK=1; fi
+            if attempt "Percobaan 3: --no-tree-shake-icons" \
+                flutter build apk "${BASE[@]}" --split-per-abi --no-tree-shake-icons --android-skip-build-dependency-validation; then OK=1; fi
           fi
 
-          # Percobaan 4: tanpa --split-per-abi (kadang bantu di project aneh)
+          # 4) Tanpa split-per-abi
           if [ "$OK" != "1" ]; then
             bump_heap
-            restore_gradle
-            disable_minify
-            ARGS2=(--"$MODE" --target-platform android-arm64)
-            if attempt "Percobaan 4: tanpa split-per-abi" flutter build apk "${ARGS2[@]}" --android-skip-build-dependency-validation; then OK=1; fi
+            if attempt "Percobaan 4: tanpa split-per-abi" \
+                flutter build apk "${BASE[@]}" --no-tree-shake-icons --android-skip-build-dependency-validation; then OK=1; fi
+          fi
+
+          # 5) Default ABI + no tree-shake
+          if [ "$OK" != "1" ]; then
+            bump_heap
+            if attempt "Percobaan 5: default ABI" \
+                flutter build apk --"$MODE" --no-tree-shake-icons --android-skip-build-dependency-validation; then OK=1; fi
+          fi
+
+          # 6) Last resort: clean + no-tree-shake + skip validation
+          if [ "$OK" != "1" ]; then
+            bump_heap
+            clean_build
+            if attempt "Percobaan 6: clean + no-tree-shake" \
+                flutter build apk --"$MODE" --no-tree-shake-icons --android-skip-build-dependency-validation; then OK=1; fi
           fi
 
           if [ "$OK" != "1" ]; then
             {
               echo "### ❌ Build APK gagal ($MODE)"
+              echo
+              echo "Cari error utama:"
+              echo '```'
+              grep -E 'FAILURE:|What went wrong:|Error:|error:|Execution failed|A problem occurred|KeytoolException|keystore|R8|minify|Tree-shaking|FAILED' "$LOG" | tail -n 40
+              echo '```'
               echo
               echo "50 baris terakhir log:"
               echo '```'
