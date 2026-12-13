@@ -392,7 +392,7 @@ jobs:
               if [ -f android/gradle.properties ]; then
                 sed -i -E '/^org\.gradle\.jvmargs=/ s/-Xmx[0-9]+[kKmMgG]/-Xmx6g/' android/gradle.properties
               fi
-              pkill -f GradleDaemon || true
+              pkill -f '[G]radleDaemon' || true
               sleep 2
             fi
           }
@@ -569,3 +569,4 @@ jobs:
           path: capapp/android/app/build/outputs/apk/debug/*.apk
           retention-days: 1
           
+        
