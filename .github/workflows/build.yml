@@ -86,10 +86,14 @@ jobs:
             echo "zip_path atau zip_url wajib diisi"
             exit 1
           fi
-          unzip -tq project.zip
+          # exit code 1 dari unzip hanya peringatan (mis. ZIP buatan Windows), tetap lanjut
+          unzip -tq project.zip || [ $? -eq 1 ]
           mkdir src
-          unzip -q project.zip -d src
-          PUB="$(find src -name pubspec.yaml -not -path "*/.*" | head -n 1)"
+          unzip -q project.zip -d src || [ $? -eq 1 ]
+          # FIX: ambil pubspec.yaml yang PALING DEKAT ke root (bukan yang pertama ketemu),
+          # supaya folder example/ atau sub-package tidak terpilih. Pakai awk (bukan head)
+          # agar tidak kena SIGPIPE di bawah pipefail.
+          PUB="$(find src -name pubspec.yaml -not -path "*/.*" | awk -F/ 'NR==1||NF<m{m=NF;p=$0} END{print p}')"
           [ -n "$PUB" ] || { echo "pubspec.yaml tidak ditemukan di ZIP"; exit 1; }
           echo "PROJECT_DIR=$(dirname "$PUB")" >> "$GITHUB_ENV"
 
@@ -111,17 +115,69 @@ jobs:
 
       - name: Flutter pub get
         working-directory: ${{ env.PROJECT_DIR }}
-        run: flutter pub get
+        run: |
+          flutter pub get || {
+            echo "pub get gagal, coba ulang tanpa pubspec.lock"
+            rm -f pubspec.lock
+            flutter pub get
+          }
 
       - name: Pastikan folder android ada
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           if [ ! -d android ]; then
-            flutter create --platforms=android .
+            # FIX: tanpa --project-name, flutter memakai NAMA FOLDER sebagai nama project.
+            # Folder seperti "AQUAS_MUSIC_PLAYER" / "my app" bukan nama package Dart yang valid
+            # -> flutter create gagal. Ambil nama dari pubspec.yaml.
+            NAME="$(sed -nE "s/^name:[[:space:]]*['\"]?([A-Za-z0-9_]+).*/\1/p" pubspec.yaml | head -n 1 | tr 'A-Z' 'a-z')"
+            if [ -n "$NAME" ]; then
+              flutter create --platforms=android --project-name "$NAME" .
+            else
+              flutter create --platforms=android .
+            fi
           fi
+
+      - name: Pastikan izin INTERNET
+        working-directory: ${{ env.PROJECT_DIR }}
+        continue-on-error: true
+        run: |
+          # Manifest bawaan flutter create hanya punya INTERNET di debug; di release
+          # aplikasi tidak bisa akses jaringan. Tambahkan kalau belum ada.
+          python3 - <<'PYEOF'
+          import re, pathlib
+          p = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          if p.exists():
+              t = p.read_text()
+              if "android.permission.INTERNET" not in t:
+                  t = re.sub(r"(<manifest\b[^>]*>)", r'\1\n    <uses-permission android:name="android.permission.INTERNET"/>', t, count=1)
+                  p.write_text(t)
+                  print("INTERNET permission ditambahkan")
+          PYEOF
+
+      - name: Auto-fix minSdk
+        working-directory: ${{ env.PROJECT_DIR }}
+        continue-on-error: true
+        run: |
+          # Plugin modern (firebase dll) butuh minSdk >= 23; angka lebih kecil bikin build gagal
+          python3 - <<'PYEOF'
+          import re, pathlib
+          for p in ("android/app/build.gradle", "android/app/build.gradle.kts"):
+              f = pathlib.Path(p)
+              if not f.exists():
+                  continue
+              t = f.read_text()
+              def bump(m):
+                  return m.group(0) if int(m.group(2)) >= 23 else m.group(1) + "23"
+              n = re.sub(r"(\bminSdk(?:Version)?\s*=?\s*)(\d+)\b", bump, t)
+              if n != t:
+                  f.write_text(n)
+                  print("minSdk dinaikkan ke 23 di " + p)
+          PYEOF
 
       - name: Auto-fix ikon launcher
         working-directory: ${{ env.PROJECT_DIR }}
+        # FIX: ikon hanya kosmetik, jangan sampai menggagalkan seluruh build
+        continue-on-error: true
         run: |
           if command -v magick >/dev/null 2>&1; then IM="magick"
           elif command -v convert >/dev/null 2>&1; then IM="convert"
@@ -166,16 +222,61 @@ jobs:
         run: |
           W=android/gradle/wrapper/gradle-wrapper.properties
           MIN=8.14
+
+          # FIX: deteksi versi AGP. Gradle 8.14 tidak kompatibel dengan AGP 7.x ke bawah,
+          # jadi Gradle hanya dinaikkan jika AGP >= 8 (atau AGP tidak terdeteksi).
+          AGP=""
+          for F in android/settings.gradle android/settings.gradle.kts android/build.gradle android/build.gradle.kts; do
+            [ -f "$F" ] || continue
+            V="$(grep -E 'com\.android\.(application|tools\.build:gradle)' "$F" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)"
+            if [ -n "$V" ]; then AGP="$V"; break; fi
+          done
+          AGP_MAJOR="${AGP%%.*}"
+          echo "AGP terdeteksi: ${AGP:-tidak terdeteksi}"
+
           if [ -f "$W" ]; then
             CUR=$(grep -oE 'gradle-[0-9]+(\.[0-9]+)*' "$W" | head -n 1 | sed 's/gradle-//')
-            if [ -n "$CUR" ] && [ "$(printf '%s\n%s\n' "$CUR" "$MIN" | sort -V | head -n 1)" != "$MIN" ]; then
+            if [ -n "$AGP_MAJOR" ] && [ "$AGP_MAJOR" -lt 8 ]; then
+              echo "AGP $AGP < 8, Gradle tidak dinaikkan (tetap $CUR)"
+            elif [ -n "$CUR" ] && [ "$(printf '%s\n%s\n' "$CUR" "$MIN" | sort -V | head -n 1)" != "$MIN" ]; then
               sed -i -E "s#gradle-[0-9.]+-(all|bin)\.zip#gradle-$MIN-all.zip#" "$W"
             fi
           fi
-          if [ -d android ]; then
-            touch android/gradle.properties
-            grep -q '^android.newDsl' android/gradle.properties || echo 'android.newDsl=false' >> android/gradle.properties
-          fi
+
+          # FIX "Java heap space": tanpa org.gradle.jvmargs, Gradle hanya memakai 512MB; angka kecil
+          # (mis. -Xmx1536M / -Xmx2G) juga tidak cukup untuk Kotlin/Jetify/R8. Naikkan minimal ke 4g.
+          python3 - <<'PYEOF'
+          import re, pathlib
+          if pathlib.Path("android").is_dir():
+              p = pathlib.Path("android/gradle.properties")
+              lines = p.read_text().splitlines() if p.exists() else []
+
+              def to_mb(m):
+                  n = int(m.group(1))
+                  return {"k": n / 1024, "m": n, "g": n * 1024}[m.group(2).lower()]
+
+              def ensure_heap(key, need_mb, default):
+                  for i, ln in enumerate(lines):
+                      if ln.startswith(key + "="):
+                          m = re.search(r"-Xmx(\d+)([kKmMgG])", ln)
+                          want = "-Xmx%dg" % (need_mb // 1024)
+                          if not m:
+                              lines[i] = ln + " " + want
+                          elif to_mb(m) < need_mb:
+                              lines[i] = ln[:m.start()] + want + ln[m.end():]
+                          return
+                  lines.append(key + "=" + default)
+
+              def ensure(key, value):
+                  if not any(ln.split("=")[0].strip() == key for ln in lines):
+                      lines.append(key + "=" + value)
+
+              ensure_heap("org.gradle.jvmargs", 4096, "-Xmx4g -XX:MaxMetaspaceSize=1g")
+              ensure_heap("kotlin.daemon.jvmargs", 2048, "-Xmx2g")
+              ensure("android.useAndroidX", "true")
+              ensure("android.newDsl", "false")
+              p.write_text("\n".join(lines) + "\n")
+          PYEOF
 
       - name: Auto-fix build.gradle (minify + shrink)
         working-directory: ${{ env.PROJECT_DIR }}
@@ -183,48 +284,83 @@ jobs:
           python3 - <<'PYEOF'
           import re, pathlib
 
+          PROGUARD = """# auto-generated
+          -dontwarn com.google.android.play.core.**
+          -dontwarn io.flutter.embedding.engine.deferredcomponents.**
+          -dontwarn javax.annotation.**
+          -dontwarn org.conscrypt.**
+          -dontwarn org.bouncycastle.**
+          -dontwarn org.openjsse.**
+          -dontwarn com.google.errorprone.annotations.**
+          """
+
           candidates = ["android/app/build.gradle", "android/app/build.gradle.kts"]
           path = next((p for p in candidates if pathlib.Path(p).exists()), None)
           if not path:
               print("build.gradle app tidak ditemukan, skip patch")
               raise SystemExit(0)
 
-          text = pathlib.Path(path).read_text()
+          # proguard-rules.pro wajib ada, biar proguardFiles tidak error
+          pg = pathlib.Path("android/app/proguard-rules.pro")
+          if not pg.exists():
+              pg.write_text(PROGUARD)
+
+          f = pathlib.Path(path)
+          text = f.read_text()
           is_kts = path.endswith(".kts")
 
           if "minifyEnabled" in text or "isMinifyEnabled" in text:
               print("minify sudah diatur, skip patch")
+              raise SystemExit(0)
+
+          if is_kts:
+              inner = (
+                  "            isMinifyEnabled = true\n"
+                  "            isShrinkResources = true\n"
+                  "            proguardFiles(getDefaultProguardFile(\"proguard-android-optimize.txt\"), \"proguard-rules.pro\")\n"
+              )
           else:
-              if is_kts:
-                  block = (
-                      "        release {\n"
-                      "            isMinifyEnabled = true\n"
-                      "            isShrinkResources = true\n"
-                      "            proguardFiles(getDefaultProguardFile(\"proguard-android-optimize.txt\"), \"proguard-rules.pro\")\n"
-                      "        }\n"
-                  )
-              else:
-                  block = (
-                      "        release {\n"
-                      "            minifyEnabled true\n"
-                      "            shrinkResources true\n"
-                      "            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'\n"
-                      "        }\n"
-                  )
+              inner = (
+                  "            minifyEnabled true\n"
+                  "            shrinkResources true\n"
+                  "            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'\n"
+              )
 
-              m = re.search(r"buildTypes\s*\{", text)
-              if m:
-                  insert_at = m.end()
-                  text = text[:insert_at] + "\n" + block + text[insert_at:]
-                  pathlib.Path(path).write_text(text)
-                  print(f"Patched {path}")
-              else:
-                  print("buildTypes block tidak ditemukan, skip patch")
+          def block_end(s, open_idx):
+              depth = 0
+              for i in range(open_idx, len(s)):
+                  if s[i] == "{":
+                      depth += 1
+                  elif s[i] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return i
+              return len(s)
 
-          # proguard-rules.pro wajib ada walau kosong, biar proguardFiles tidak error
-          pg = pathlib.Path("android/app/proguard-rules.pro")
-          if not pg.exists():
-              pg.write_text("# auto-generated, kosong\n")
+          m = re.search(r"buildTypes\s*\{", text)
+          if not m:
+              print("buildTypes block tidak ditemukan, skip patch")
+              raise SystemExit(0)
+
+          # Backup: kalau build dengan minify gagal (R8), workflow akan mencoba lagi tanpa minify
+          pathlib.Path(path + ".noshrink.bak").write_text(text)
+
+          bt_open = m.end() - 1
+          bt_end = block_end(text, bt_open)
+          body = text[bt_open:bt_end]
+
+          # FIX: kalau blok release sudah ada, isi disisipkan KE DALAM blok itu
+          # (bukan membuat blok release kedua yang bisa bentrok)
+          r = re.search(r"(?:getByName\(\s*[\"']release[\"']\s*\)|\brelease)\s*\{", body)
+          if r:
+              at = bt_open + r.end()
+              text = text[:at] + "\n" + inner + text[at:]
+          else:
+              at = m.end()
+              text = text[:at] + "\n        release {\n" + inner + "        }\n" + text[at:]
+
+          f.write_text(text)
+          print(f"Patched {path}")
           PYEOF
 
       - name: Build APK
@@ -232,16 +368,82 @@ jobs:
         env:
           BUILD_TYPE: ${{ inputs.build_type }}
         run: |
+          set -uo pipefail
           MODE=release
           [ "$BUILD_TYPE" = "debug" ] && MODE=debug
-          flutter build apk --$MODE --target-platform android-arm64 --split-per-abi || \
-            flutter build apk --$MODE --target-platform android-arm64 --split-per-abi --android-skip-build-dependency-validation
+          ARGS=(--"$MODE" --target-platform android-arm64 --split-per-abi)
+          LOG="$RUNNER_TEMP/build.log"
+          : > "$LOG"
+
+          attempt() {
+            local title="$1"; shift
+            echo "::group::$title"
+            echo "=== $title ===" >> "$LOG"
+            "$@" 2>&1 | tee -a "$LOG"
+            local rc="${PIPESTATUS[0]}"
+            echo "::endgroup::"
+            return "$rc"
+          }
+
+          bump_heap() {
+            # Kehabisan memori (Java heap space / OutOfMemoryError) -> naikkan heap Gradle ke 6g
+            if grep -qE 'Java heap space|OutOfMemoryError|GC overhead limit|Metaspace' "$LOG"; then
+              echo "Terdeteksi kehabisan memori, heap Gradle dinaikkan ke 6g"
+              if [ -f android/gradle.properties ]; then
+                sed -i -E '/^org\.gradle\.jvmargs=/ s/-Xmx[0-9]+[kKmMgG]/-Xmx6g/' android/gradle.properties
+              fi
+              pkill -f GradleDaemon || true
+              sleep 2
+            fi
+          }
+
+          OK=0
+          if attempt "Percobaan 1: build normal" flutter build apk "${ARGS[@]}"; then OK=1; fi
+          if [ "$OK" != "1" ]; then
+            bump_heap
+            if attempt "Percobaan 2: lewati validasi dependency" flutter build apk "${ARGS[@]}" --android-skip-build-dependency-validation; then OK=1; fi
+          fi
+          if [ "$OK" != "1" ]; then
+            bump_heap
+            # Percobaan 3: kembalikan build.gradle ke aslinya (tanpa minify/shrink dari patch)
+            RESTORED=0
+            for F in android/app/build.gradle android/app/build.gradle.kts; do
+              if [ -f "$F.noshrink.bak" ]; then cp "$F.noshrink.bak" "$F"; RESTORED=1; fi
+            done
+            if [ "$RESTORED" = "1" ]; then
+              if attempt "Percobaan 3: tanpa minify/shrink" flutter build apk "${ARGS[@]}" --android-skip-build-dependency-validation; then
+                OK=1
+              fi
+            fi
+          fi
+
+          if [ "$OK" != "1" ]; then
+            {
+              echo "### ❌ Build APK gagal"
+              echo
+              echo "50 baris terakhir log:"
+              echo '```'
+              tail -n 50 "$LOG"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.job_id }}
           path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/*.apk
           retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload log build (hanya jika gagal)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-${{ inputs.job_id }}
+          path: ${{ runner.temp }}/build.log
+          retention-days: 1
+          if-no-files-found: ignore
 
 
   # ---------------------------------------------------------------
@@ -297,7 +499,7 @@ jobs:
           from urllib.parse import urlparse
 
           url = os.environ["WEB_URL"].strip()
-          name = re.sub(r"[^\w .&\-]", "", os.environ.get("APP_NAME", "")).strip()[:30] or "Web App"
+          name = re.sub(r"\s+", " ", re.sub(r"[^\w .\-]", "", os.environ.get("APP_NAME", ""))).strip()[:30].strip() or "Web App"
           host = (urlparse(url).hostname or "web").lower()
           slug = re.sub(r"[^a-z0-9]", "", host)[:24] or "web"
           app_id = "com.web2apk.w" + slug
@@ -356,7 +558,10 @@ jobs:
         working-directory: capapp/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon || {
+            echo "Percobaan 1 gagal, coba ulang dengan --stacktrace"
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          }
 
       - uses: actions/upload-artifact@v4
         with:
